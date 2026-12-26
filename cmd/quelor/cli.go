@@ -30,7 +30,10 @@ const usageText = `usage: quelor <command> [flags]
 
 commands:
   admit --resource <github_api|github_search|github_graphql|github_code_search|dockerhub_pulls> --need <n> [--optional] [--json] [--api-url <url>]
-  classify [--exit-code <n>] [--http-status <n>] [--timed-out] [--log-file <path>|-] [--rules <path>]
+  admit --resource host_load --need <n> [--optional] [--json] [--config <file.yaml>]
+  lease <acquire|renew|settle> --url <quelord> --holder <id> ...   (quelor lease --help)
+  renew --resource <name> --remaining <0-1> [--threshold <0-1>] [--reset <time>] [--json]
+  classify [--exit-code <n>] [--http-status <n>] [--timed-out] [--log-file <path>|-] [--rules <path>] [--json]
   mcp [--rate <n>/<dur>] [--max-concurrent <n>] [--call-timeout <dur>] [--coalesce] [--trace <file.jsonl>] -- <server-cmd> [args...]
   replay --trace <file.jsonl> --decider <file.yaml> [--json]
   version
@@ -47,6 +50,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 	switch args[0] {
 	case "admit":
 		return runAdmit(args[1:], stdout, stderr, getenv)
+	case "lease":
+		return runLease(args[1:], stdout, stderr, getenv)
+	case "renew":
+		return runRenew(args[1:], stdout, stderr)
 	case "classify":
 		return runClassify(args[1:], stdin, stdout, stderr)
 	case "mcp":
@@ -72,14 +79,18 @@ var newDockerHubReader = func(username, token string) admit.ResourceReader {
 	return &admit.DockerHubReader{Username: username, Token: token}
 }
 
+// loadavgPath is where host_load is read. Tests replace it.
+var loadavgPath = admit.DefaultLoadavgPath
+
 func runAdmit(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
 	fs := flag.NewFlagSet("quelor admit", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	resource := fs.String("resource", "", "resource to check (GitHub rate limits or dockerhub_pulls)")
+	resource := fs.String("resource", "", "GitHub rate-limit resource (github_api, github_search, github_graphql, github_code_search), dockerhub_pulls or host_load")
 	need := fs.Int64("need", 0, "quantity required; must be > 0")
 	optional := fs.Bool("optional", false, "defer instead of degrade when remaining is short")
 	asJSON := fs.Bool("json", false, "print the result as JSON")
 	apiURL := fs.String("api-url", "", "GitHub API base URL (default $GITHUB_API_URL or https://api.github.com)")
+	configPath := fs.String("config", "", "YAML file with host_load limits")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -93,24 +104,43 @@ func runAdmit(args []string, stdout, stderr io.Writer, getenv func(string) strin
 		fmt.Fprint(stderr, usageText)
 		return exitUsage
 	}
-	base := strings.TrimSpace(*apiURL)
-	if base == "" {
-		base = strings.TrimSpace(getenv("GITHUB_API_URL"))
-	}
-	resourceName := strings.TrimSpace(*resource)
-	var reader admit.ResourceReader
-	if resourceName == admit.ResourceDockerHubPulls {
-		reader = newDockerHubReader(
+	name := strings.TrimSpace(*resource)
+	var reading admit.Reading
+	var err error
+	if name == admit.ResourceHostLoad {
+		var host admit.HostLoad
+		if *configPath != "" {
+			raw, rerr := os.ReadFile(*configPath)
+			if rerr == nil {
+				host, rerr = admit.ParseHostLoadConfig(raw)
+			}
+			if rerr != nil {
+				fmt.Fprintf(stderr, "admit: --config: %v\n", rerr)
+				return exitUsage
+			}
+		}
+		host.Path = loadavgPath
+		reading, err = host.Read()
+	} else if *configPath != "" {
+		fmt.Fprintln(stderr, "admit: --config only applies to --resource host_load")
+		return exitUsage
+	} else if name == admit.ResourceDockerHubPulls {
+		reader := newDockerHubReader(
 			strings.TrimSpace(getenv("DOCKERHUB_USERNAME")),
 			strings.TrimSpace(getenv("DOCKERHUB_TOKEN")),
 		)
+		reading, err = reader.Read(context.Background(), name)
 	} else {
-		reader = &admit.Client{
+		base := strings.TrimSpace(*apiURL)
+		if base == "" {
+			base = strings.TrimSpace(getenv("GITHUB_API_URL"))
+		}
+		client := &admit.Client{
 			BaseURL: base,
 			Token:   strings.TrimSpace(getenv("GITHUB_TOKEN")),
 		}
+		reading, err = client.Read(context.Background(), name)
 	}
-	reading, err := reader.Read(context.Background(), resourceName)
 	result := admit.Decide(reading, err, *need, *optional)
 	if werr := result.WriteGitHubOutput(getenv("GITHUB_OUTPUT")); werr != nil {
 		fmt.Fprintf(stderr, "admit: write GITHUB_OUTPUT: %v\n", werr)
@@ -141,6 +171,7 @@ func runClassify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	timedOut := fs.Bool("timed-out", false, "unit timed out")
 	logFile := fs.String("log-file", "", "log file path, or - for stdin")
 	rulesPath := fs.String("rules", "", "ruleset file; default ruleset when empty")
+	asJSON := fs.Bool("json", false, "print the result as JSON")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -174,6 +205,16 @@ func runClassify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		Log:        logText,
 		TimedOut:   *timedOut,
 	})
+	if *asJSON {
+		result := struct {
+			FailureClass quelor.OutcomeClass `json:"failure_class"`
+		}{FailureClass: got.Class}
+		if err := json.NewEncoder(stdout).Encode(result); err != nil {
+			fmt.Fprintf(stderr, "classify: %v\n", err)
+			return exitIO
+		}
+		return exitOK
+	}
 	if !got.Failed {
 		fmt.Fprintln(stdout, "success")
 		return exitOK
