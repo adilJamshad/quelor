@@ -567,7 +567,6 @@ func dockerHubRegistry(header map[string]string) http.HandlerFunc {
 }
 
 // The verdict matrix that #52 asks for, driven end to end through runAdmit.
-// The verdict matrix that #52 asks for, driven end to end through runAdmit.
 func TestAdmitDockerHubVerdicts(t *testing.T) {
 	enough := dockerHubRegistry(map[string]string{"ratelimit-limit": "100;w=21600", "ratelimit-remaining": "90;w=21600"})
 	short := dockerHubRegistry(map[string]string{"ratelimit-limit": "100;w=21600", "ratelimit-remaining": "10;w=21600"})
@@ -576,6 +575,10 @@ func TestAdmitDockerHubVerdicts(t *testing.T) {
 	spent := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ratelimit-limit", "100;w=21600")
 		w.Header().Set("ratelimit-remaining", "0;w=21600")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}
+	refusedWithCount := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ratelimit-remaining", "500;w=21600")
 		w.WriteHeader(http.StatusTooManyRequests)
 	}
 
@@ -603,6 +606,9 @@ func TestAdmitDockerHubVerdicts(t *testing.T) {
 		{"spent budget degrades when required", nil, spent, false, 43,
 			"degraded dockerhub_pulls need=50 remaining=0 reset=", "verdict=degraded\nremaining=0\n",
 			"demand is required"},
+		{"refusal with a count left degrades even when optional", nil, refusedWithCount, true, 43,
+			"degraded dockerhub_pulls need=50 remaining=0 reset=", "verdict=degraded\nremaining=\n",
+			"rate-limit request: http 429"},
 		{"absent header degrades", nil, absent, false, 43,
 			"degraded dockerhub_pulls need=50 remaining=0 reset=", "verdict=degraded\nremaining=\n",
 			"missing ratelimit-remaining"},

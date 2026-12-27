@@ -258,6 +258,13 @@ func dhFailureCases(t *testing.T) []struct {
 			})
 		}, "rate-limit request: http 429"},
 
+		{"registry refuses with a count left", func() *DockerHubReader {
+			return dhReader(t, dhTokenOK("tok"), func(w http.ResponseWriter, req *http.Request) {
+				w.Header().Set("ratelimit-remaining", "500;w=21600")
+				w.WriteHeader(http.StatusTooManyRequests)
+			})
+		}, "rate-limit request: http 429"},
+
 		{"registry forbids with counts", func() *DockerHubReader {
 			return dhReader(t, dhTokenOK("tok"), func(w http.ResponseWriter, req *http.Request) {
 				w.Header().Set("ratelimit-remaining", "0")

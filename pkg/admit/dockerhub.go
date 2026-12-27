@@ -129,8 +129,9 @@ func (c *DockerHubReader) Read(ctx context.Context, resource string) (Reading, e
 		// Docker Hub refuses the pull once the budget is spent, but the refusal
 		// still reports the counts. A spent budget is a known zero, not an
 		// unknown reading, so an optional demand can defer instead of degrade.
+		// Any other count contradicts the refusal, so the reading is unknown.
 		limit, remaining, err := dockerHubCounts(registryResp.Header)
-		if err != nil {
+		if err != nil || remaining != 0 {
 			return out, fmt.Errorf("dockerhub rate-limit request: http %d", status)
 		}
 		out.Limit, out.Remaining = limit, remaining
